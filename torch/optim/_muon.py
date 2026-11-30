@@ -2,6 +2,7 @@
 # mypy: disable-error-code=arg-type
 """Implementation of the Muon optimizer."""
 
+import functools
 import math
 from collections.abc import MutableMapping
 from typing import cast
@@ -37,6 +38,64 @@ _MAX_NS_BATCH_NUMEL = 2**27
 _MAX_BATCHED_MATRIX_NUMEL = 2**25
 
 
+@functools.cache
+def _symmetric_mm_tiling(device: torch.device) -> tuple[int, int] | None:
+    """(tile side, tiles per wave) of the symmetric kernel on ``device``, None if unusable there."""
+    if torch.version.hip is not None:
+        return None
+    from torch._native import cutedsl_utils
+    from torch._native.common_utils import check_native_jit_disabled
+
+    major, minor = torch.cuda.get_device_capability(device)
+    # Hopper and older are not measured. The installed CuTeDSL must know the exact
+    # arch it compiles for, and the vendored QuACK must have a kernel for the
+    # major, so newer GPUs are picked up once both are updated.
+    if (
+        major < 10
+        or not cutedsl_utils.runtime_available()
+        or not cutedsl_utils._version_is_ok()
+        or check_native_jit_disabled()
+    ):
+        return None
+    from cutlass.base_dsl.arch import Arch
+
+    from torch._vendor.quack.gemm_interface import _symmetric_gemm_config
+
+    if f"sm_{major}{minor}a" not in Arch.__members__:
+        return None
+    try:
+        _, tile_n, cluster_m, _ = _symmetric_gemm_config(major)
+    except NotImplementedError:
+        return None
+    # QuACK computes one tile_n x tile_n output tile per cluster of cluster_m SMs.
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return tile_n, sms // cluster_m
+
+
+def _use_symmetric_mm(ortho_update: Tensor) -> bool:
+    # The Gram products of a wide (..., m, n) update are symmetric (..., m, m), so a
+    # kernel computing only the upper-triangle output tiles does about half the
+    # work. Tiles run in waves, so it is only faster than mm / bmm when it needs
+    # fewer waves. Subclasses (e.g. DTensor) and compiled code keep mm.
+    m, n = ortho_update.shape[-2:]
+    if not (
+        type(ortho_update) is Tensor
+        and ortho_update.is_cuda
+        and not torch.compiler.is_compiling()
+        and m % 8 == 0
+        and n % 8 == 0
+    ):
+        return False
+    tiling = _symmetric_mm_tiling(ortho_update.device)
+    if tiling is None:
+        return False
+    side, slots = tiling
+    batch_size = ortho_update.size(0) if ortho_update.ndim == 3 else 1
+    tiles = math.ceil(m / side)
+    full_waves = math.ceil(batch_size * tiles * tiles / slots)
+    return math.ceil(batch_size * tiles * (tiles + 1) // 2 / slots) < full_waves
+
+
 def _newtonschulz_iterations(
     ortho_update: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int
 ) -> Tensor:
@@ -46,9 +105,19 @@ def _newtonschulz_iterations(
     tall = ortho_update.size(-2) > ortho_update.size(-1)
     if tall:
         ortho_update = ortho_update.mT
+    symmetric = _use_symmetric_mm(ortho_update)
+    if symmetric:
+        from torch._vendor.quack.gemm_interface import gemm_symmetric
     for _ in range(ns_steps):
-        gram_matrix = ortho_update @ ortho_update.mT
-        gram_update = addmm(gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c)
+        if symmetric:
+            gram_matrix = gemm_symmetric(ortho_update, ortho_update.mT)
+            # gram_matrix is symmetric, so gram_matrix @ gram_matrix is too
+            gram_update = gemm_symmetric(
+                gram_matrix, gram_matrix.mT, C=gram_matrix, alpha=c, beta=b
+            )
+        else:
+            gram_matrix = ortho_update @ ortho_update.mT
+            gram_update = addmm(gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c)
         ortho_update = addmm(ortho_update, gram_update, ortho_update, beta=a)
     return ortho_update.mT if tall else ortho_update
 
@@ -113,7 +182,8 @@ def _multi_tensor_zeropower_via_newtonschulz(
     batches = []
     for (device, m, n), indices in batch_indices.items():
         # Cap the batch size, which bounds the Newton-Schulz temporaries.
-        size = 1 if m * n > _MAX_BATCHED_MATRIX_NUMEL else _MAX_NS_BATCH_NUMEL // (m * n)
+        numel = m * n
+        size = 1 if numel > _MAX_BATCHED_MATRIX_NUMEL else _MAX_NS_BATCH_NUMEL // numel
         for chunk in (indices[k : k + size] for k in range(0, len(indices), size)):
             batch = torch.empty((len(chunk), m, n), dtype=torch.bfloat16, device=device)
             srcs = [updates[i].mT if tall[i] else updates[i] for i in chunk]

@@ -3008,6 +3008,45 @@ class TestOptimRenewed(TestCase):
             expected,
         )
 
+    @onlyAccelerator
+    @parametrize("foreach", [False, True])
+    def test_muon_symmetric_mm_matches_mm(self, device, foreach):
+        from torch.optim import _muon
+
+        device = torch.device(device)
+        if device.type != "cuda" or _muon._symmetric_mm_tiling(device) is None:
+            self.skipTest("needs CuTeDSL and a GPU of compute capability 10 or more")
+        # The symmetric kernel is used when it saves a wave of output tiles: on
+        # 4096 x 4096 Gram matrices and on a batch of 16 1024 x 1024 ones (foreach),
+        # but never on 128 x 128 ones, which fit in a single tile.
+        shapes = [(4096, 4096), (4096, 8192), (8192, 4096)]
+        if foreach:
+            shapes += [(1024, 2048), (2048, 1024)] * 8
+        grads = [torch.randn(shape, device=device) for shape in shapes]
+        args = (
+            (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C),
+            _muon.DEFAULT_NS_STEPS,
+            _muon.EPS,
+        )
+
+        def orthogonalize():
+            if foreach:
+                updates = [g.clone() for g in grads]
+                return _muon._multi_tensor_zeropower_via_newtonschulz(updates, *args)
+            return [_muon._zeropower_via_newtonschulz(g, *args) for g in grads]
+
+        self.assertTrue(_muon._use_symmetric_mm(grads[0]))
+        batch = torch.empty(16, 1024, 2048, device=device, dtype=torch.bfloat16)
+        self.assertTrue(_muon._use_symmetric_mm(batch))
+        self.assertFalse(_muon._use_symmetric_mm(batch[:, :128, :256]))
+        actual = orthogonalize()
+        with patch.object(_muon, "_use_symmetric_mm", return_value=False):
+            expected = orthogonalize()
+        for a, e in zip(actual, expected):
+            # Both run bf16 GEMMs with different accumulation orders; a wrong
+            # transpose or coefficient would give a relative error of order 1.
+            self.assertLess((a.float() - e.float()).norm() / e.float().norm(), 2e-2)
+
 
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
