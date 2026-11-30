@@ -2,6 +2,7 @@
 # mypy: disable-error-code=arg-type
 """Implementation of the Muon optimizer."""
 
+import functools
 import math
 from collections.abc import MutableMapping
 
@@ -27,6 +28,37 @@ DEFAULT_A = 3.4445
 DEFAULT_B = -4.7750
 DEFAULT_C = 2.0315
 DEFAULT_NS_STEPS = 5
+# Below this size, cuBLAS beats the symmetric kernel on the Gram products.
+_SYMMETRIC_MM_MIN_SIZE = 4096
+
+
+@functools.cache
+def _symmetric_mm_available(device: torch.device) -> bool:
+    if torch.version.hip is not None:
+        return False
+    from torch._native import cutedsl_utils
+    from torch._native.common_utils import check_native_jit_disabled
+
+    return (
+        cutedsl_utils.runtime_available()
+        and cutedsl_utils._version_is_ok()
+        and not check_native_jit_disabled()
+        and torch.cuda.get_device_capability(device)[0] in (10, 11)
+    )
+
+
+def _use_symmetric_mm(grad: Tensor) -> bool:
+    # Gram products are symmetric, so a kernel computing only one triangle does
+    # about half the work. Subclasses (e.g. DTensor) and compiled code keep mm.
+    return (
+        type(grad) is Tensor
+        and grad.is_cuda
+        and not torch.compiler.is_compiling()
+        and min(grad.shape) >= _SYMMETRIC_MM_MIN_SIZE
+        and grad.size(0) % 8 == 0
+        and grad.size(1) % 8 == 0
+        and _symmetric_mm_available(grad.device)
+    )
 
 
 def _zeropower_via_newtonschulz(
@@ -59,12 +91,23 @@ def _zeropower_via_newtonschulz(
     # Ensure spectral norm is at most 1
     ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
     # Perform the NS iterations
-    for _ in range(ns_steps):
-        gram_matrix = ortho_grad @ ortho_grad.T
-        gram_update = torch.addmm(
-            gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
-        )
-        ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
+    if _use_symmetric_mm(grad):
+        from torch._vendor.quack.gemm_interface import gemm_symmetric
+
+        for _ in range(ns_steps):
+            gram_matrix = gemm_symmetric(ortho_grad, ortho_grad.mT)
+            # gram_matrix is symmetric, so gram_matrix @ gram_matrix is too
+            gram_update = gemm_symmetric(
+                gram_matrix, gram_matrix.mT, C=gram_matrix, alpha=c, beta=b
+            )
+            ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
+    else:
+        for _ in range(ns_steps):
+            gram_matrix = ortho_grad @ ortho_grad.T
+            gram_update = torch.addmm(
+                gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
+            )
+            ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
 
     if grad.size(0) > grad.size(1):
         ortho_grad = ortho_grad.T

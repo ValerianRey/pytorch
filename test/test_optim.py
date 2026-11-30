@@ -2991,6 +2991,28 @@ class TestOptimRenewed(TestCase):
             expected,
         )
 
+    @onlyAccelerator
+    @parametrize("shape", [(4096, 4096), (4096, 8192), (8192, 4096)])
+    def test_muon_symmetric_mm_matches_mm(self, device, shape):
+        from torch.optim import _muon
+
+        device = torch.device(device)
+        if device.type != "cuda" or not _muon._symmetric_mm_available(device):
+            self.skipTest("needs CuTeDSL and an SM100 or SM110 GPU")
+        grad = torch.randn(shape, device=device)
+        self.assertTrue(_muon._use_symmetric_mm(grad))
+        args = (
+            (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C),
+            _muon.DEFAULT_NS_STEPS,
+            _muon.EPS,
+        )
+        actual = _muon._zeropower_via_newtonschulz(grad, *args).float()
+        with patch.object(_muon, "_use_symmetric_mm", return_value=False):
+            expected = _muon._zeropower_via_newtonschulz(grad, *args).float()
+        # Both run bf16 GEMMs with different accumulation orders; a wrong
+        # transpose or coefficient would give a relative error of order 1.
+        self.assertLess((actual - expected).norm() / expected.norm(), 2e-2)
+
 
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
