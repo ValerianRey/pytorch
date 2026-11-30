@@ -1183,6 +1183,11 @@ class TestOptimRenewed(TestCase):
                     # When maximize is True, Adafactor also tracks device_grad
                     nintermediates = 3
 
+            elif optim_cls.__name__ == "Muon":
+                # Muon orthogonalizes the updates of same-shape params in batches, so
+                # two batched iterates and two batched Gram matrices are alive at once
+                nintermediates = 2
+
             # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
             # which makes the foreach memory check fail
             if TEST_WITH_TORCHDYNAMO:
