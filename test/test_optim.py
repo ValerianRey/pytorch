@@ -3047,6 +3047,32 @@ class TestOptimRenewed(TestCase):
             # transpose or coefficient would give a relative error of order 1.
             self.assertLess((a.float() - e.float()).norm() / e.float().norm(), 2e-2)
 
+    @parametrize("foreach", [False, True])
+    def test_muon_gram_newtonschulz(self, device, foreach):
+        from torch.optim import _muon
+
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        shapes = [(32, 128), (128, 32), (32, 128), (64, 64), (48, 96)]
+        # Small entries check that the updates are normalized before the cast to float16.
+        grads = [1e-8 * torch.randn(shape, device=device) for shape in shapes]
+        for ns_steps in (1, 5, 6):
+            args = (coefficients, ns_steps, _muon.EPS)
+            with patch.object(_muon, "_GRAM_NS_MIN_WORK", 0):
+                if foreach:
+                    orthogonalize = _muon._multi_tensor_zeropower_via_newtonschulz
+                    actual = orthogonalize(list(grads), *args)
+                else:
+                    actual = [
+                        _muon._zeropower_via_newtonschulz(g, *args) for g in grads
+                    ]
+            for g, a in zip(grads, actual):
+                if g.size(0) == g.size(1):
+                    self.assertEqual(a.dtype, torch.bfloat16)
+                    continue
+                self.assertEqual(a.dtype, torch.float16)
+                e = _muon._newtonschulz_iterations(g / g.norm(), coefficients, ns_steps)
+                self.assertLess((a.float() - e).norm() / e.norm(), 1e-2)
+
 
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
