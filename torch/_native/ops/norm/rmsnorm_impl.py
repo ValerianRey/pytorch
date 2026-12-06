@@ -18,7 +18,7 @@ from ...utils.tensor import const_data_ptr, row_alignment
 from .rmsnorm_launch import NORMALIZED_SIZES, weight_grad_min_rows
 
 
-_SUPPORTED_ARCHES = (9, 10, 12)
+_SUPPORTED_ARCHES = (9, 10, 11, 12)
 
 
 def _is_supported(input: torch.Tensor) -> bool:
@@ -30,12 +30,12 @@ def _is_supported(input: torch.Tensor) -> bool:
 
 
 # quack splits each row across a CTA cluster (at most 16 on SM90/SM100 and 8
-# on SM12x) and stages the per-CTA row tile in shared memory. Rows whose tile
-# exceeds the smem budget even at the max cluster size cannot launch, and far
-# beyond that (e.g. N=2^28) the CuTe DSL compiler hangs or crashes before any
-# smem check could fire (gh-186800). Bound N here so such rows fall back to
-# aten. The reserve covers the reduction buffer, mbarriers, and smem alignment
-# (mirrors quack's _BWD_SMEM_RESERVED_BYTES).
+# on SM11.0 and SM12x) and stages the per-CTA row tile in shared memory. Rows
+# whose tile exceeds the smem budget even at the max cluster size cannot
+# launch, and far beyond that (e.g. N=2^28) the CuTe DSL compiler hangs or
+# crashes before any smem check could fire (gh-186800). Bound N here so such
+# rows fall back to aten. The reserve covers the reduction buffer, mbarriers,
+# and smem alignment (mirrors quack's _BWD_SMEM_RESERVED_BYTES).
 _SMEM_RESERVED_BYTES = 4 * 1024
 # The kernel rounds the per-CTA tile up to vecsize * threads_per_row elements
 # (reduction_base._get_tiled_copy). Both are powers of 2 with vecsize <= 8 and
@@ -50,8 +50,17 @@ def _smem_budget_bytes(device: torch.device) -> int:
     return caps(device).smem_per_block_optin - _SMEM_RESERVED_BYTES
 
 
+# SM 11.0 (Thor) carries the SM90/SM100 smem budget (228 KB opt-in) but not
+# their cluster width: launching a 16-CTA cluster there fails with
+# cudaErrorInvalidClusterSize (912), measured on Thor silicon (20 SMs,
+# 232448 B opt-in smem). Cap it at 8, as SM12x is. Note that quack's own
+# convention maps capability 11 onto 10 (NVBug 6917436), which would imply
+# 16; that mapping is not a reliable guide for cluster width.
+_SMALL_CLUSTER_ARCHES = (11, 12)
+
+
 def _max_cluster_n(device: torch.device) -> int:
-    return 8 if caps(device).cc[0] == 12 else 16
+    return 8 if caps(device).cc[0] in _SMALL_CLUSTER_ARCHES else 16
 
 
 @cache
@@ -104,6 +113,45 @@ def _misaligned_clone_unprofitable(t: torch.Tensor, n: int) -> bool:
     return t.numel() < _MISALIGNED_MIN_NUMEL
 
 
+# Both SM 11.0 gates below exist only to avoid quack's per-call Python
+# dispatch, which is 76.7 us against aten's 29.4 us on Thor. Under CUDA graph
+# capture that cost is paid once at capture and replayed away, so the gates do
+# not apply: capture records real tensors, so the override fires there (unlike
+# torch.compile, which declines at is_traced and decomposes the op anyway).
+# make_graphed_callables is the common case, and it graphs the backward too.
+# Checked last in each gate so the call (147 ns) is only made on the arch and
+# sizes that would otherwise fall back.
+def _capture_active() -> bool:
+    return torch.cuda.is_current_stream_capturing()
+
+
+# Measured on Thor silicon (SM 11.0, 20 SMs, Dec 2026) over 300 configs run
+# 5 times, order reshuffled per pass. The quack kernel itself beats aten on
+# 131 of 148 forward shapes, but eager dispatch costs about 0.03 ms against a
+# kernel that can finish in 0.008 ms, so for narrow rows the override loses on
+# dispatch overhead alone even though its kernel is faster. End to end it wins
+# 31 of 31 configs once N reaches 2**17, and in every one of the 5 passes, with
+# the slowest single pass still at 1.02x; below it, 6 of 117. Run-to-run
+# magnitude is noisy (up to 2.5x between passes), so treat the size of the win
+# as approximate; its direction above 2**17 is not. The gate is about dispatch,
+# not the kernel, which is why _capture_active lifts it under graph capture.
+_SM110_MIN_FWD_N = 1 << 17
+
+
+def _sm110_fwd_unprofitable(device: torch.device, n: int) -> bool:
+    return caps(device).cc[0] == 11 and n < _SM110_MIN_FWD_N and not _capture_active()
+
+
+# The backward is dispatch-bound at every size Thor admits: it wins 11 of 127
+# configs (8 in every pass), median 0.58x of aten. Its kernel is the faster of
+# the two (81 of 127, median 1.16x), confirmed by capturing the full
+# autograd.grad rather than the raw op (86 of 127, median 1.15x; the two agree
+# within 2% across 127 configs), so the backward runs quack under capture and
+# aten everywhere else.
+def _bwd_arch_unprofitable(device: torch.device) -> bool:
+    return caps(device).cc[0] == 11 and not _capture_active()
+
+
 @cache
 def _n_yields_valid_cp_size(n: int, dtype: torch.dtype) -> bool:
     # quack picks vecsize = gcd(N, 128 // dtype_bits) and lowers each thread's
@@ -151,6 +199,8 @@ def _fused_rms_norm_cond(
         return False
     if not _fwd_fits_smem(input, n):
         return False
+    if _sm110_fwd_unprofitable(input.device, n):
+        return False
     if _misaligned_clone_unprofitable(input, n):
         return False
     return True
@@ -183,6 +233,8 @@ def _fused_rms_norm_backward_cond(
 ) -> bool:
     n = _supported_size(input, normalized_shape, weight)
     if n is None:
+        return False
+    if _bwd_arch_unprofitable(input.device):
         return False
     if (
         not output_mask[0]

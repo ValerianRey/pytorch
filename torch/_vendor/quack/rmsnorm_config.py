@@ -35,7 +35,7 @@ class RmsNormFwdConfig:
         """Pick a launch config from the hand-tuned analytical heuristic.
 
         ``arch_major`` defaults to the current device's capability. The same
-        ladder is used for Hopper, Blackwell, and SM12x today; a future
+        ladder is used for Hopper, Blackwell, SM11.0, and SM12x today; a future
         ``_for_blackwell_fwd`` factory can be added and dispatched on
         ``arch_major >= 10``. For autotuning, use :func:`get_all_fwd_configs`.
         """
@@ -58,7 +58,7 @@ def _for_hopper_fwd(
     if arch_major < 9:
         cluster_n = 1
     else:
-        max_cluster = 8 if arch_major == 12 else 16
+        max_cluster = _max_cluster_for(arch_major)
         # cluster_n=4 is faster than cluster_n=2 for N=64k; cluster_n=8 is
         # faster for N=128k.
         if arch_major == 12 and dtype_width >= 32:
@@ -128,7 +128,9 @@ class RmsNormBwdConfig:
         if arch_major is None:
             arch_major = _detect_arch_major()
         if arch_major >= 10:
-            return _for_blackwell_bwd(N, dtype_width, dout_width, T_hint, num_acc)
+            return _for_blackwell_bwd(
+                N, dtype_width, dout_width, T_hint, num_acc, arch_major
+            )
         return _for_hopper_bwd(N, dtype_width, arch_major)
 
 
@@ -144,7 +146,7 @@ def _for_hopper_bwd(N: int, dtype_width: int, arch_major: int) -> RmsNormBwdConf
     if arch_major < 9:
         cluster_n = 1
     else:
-        max_cluster = 8 if arch_major == 12 else 16
+        max_cluster = _max_cluster_for(arch_major)
         if arch_major == 12 and dtype_width >= 32:
             thresholds = [(1024, 1), (8 * 1024, 2), (16 * 1024, 4), (32 * 1024, 8)]
         else:
@@ -166,7 +168,12 @@ def _for_hopper_bwd(N: int, dtype_width: int, arch_major: int) -> RmsNormBwdConf
 
 
 def _for_blackwell_bwd(
-    N: int, dtype_width: int, dout_width: int, T_hint: int = 0, num_acc: int = 1
+    N: int,
+    dtype_width: int,
+    dout_width: int,
+    T_hint: int = 0,
+    num_acc: int = 1,
+    arch_major: int = 10,
 ) -> RmsNormBwdConfig:
     """Pick a launch config for RMSNorm bwd on Blackwell.
 
@@ -213,7 +220,7 @@ def _for_blackwell_bwd(
             N,
             smem_stages=2,
             sum_bytes=(dtype_width + dout_width) // 8,
-            max_cluster=_max_cluster_for(10),  # Blackwell
+            max_cluster=_max_cluster_for(arch_major),
         )
     elif row_bytes > 16 * 1024:
         # Wider than 128 threads can comfortably handle at cluster_n=1; bump
@@ -398,8 +405,9 @@ def _max_cluster_for(arch_major: int) -> int:
     """Maximum cluster_n supported on this arch."""
     if arch_major < 9:
         return 1
-    # SM12x (RTX 50) supports up to 8; Hopper/Blackwell up to 16.
-    return 8 if arch_major == 12 else 16
+    # SM11.0 (Thor) and SM12x (RTX 50) support up to 8; Hopper and datacenter
+    # Blackwell up to 16.
+    return 8 if arch_major in (11, 12) else 16
 
 
 def get_all_fwd_configs() -> List[RmsNormFwdConfig]:

@@ -19076,6 +19076,36 @@ def _make_misaligned_rmsnorm_input(
 _CUTEDSL_RMSNORM_ARCH_OK = TEST_CUDA and _cutedsl_arch_ok(torch.cuda.current_device(), _CUTEDSL_RMSNORM_ARCHES)
 _CUTEDSL_RMSNORM_SKIP = f"cutedsl rms_norm override requires SM major in {_CUTEDSL_RMSNORM_ARCHES}"
 
+# The narrowest row the fwd cond admits here. SM 11.0 (Thor) gates narrow rows
+# off for performance, so tests that need the cond to fire must be at least
+# that wide; everywhere else 128 is enough and keeps these tests cheap.
+def _cutedsl_firing_n(default: int = 128) -> int:
+    if not _CUTEDSL_RMSNORM_ARCH_OK:
+        return default
+    from torch._native.ops.norm.rmsnorm_impl import _SM110_MIN_FWD_N
+
+    if torch.cuda.get_device_capability()[0] == 11:
+        return max(default, _SM110_MIN_FWD_N)
+    return default
+
+
+_FIRING_N = _cutedsl_firing_n()
+# SM 11.0 keeps the backward on aten entirely (it is slower than aten there at
+# every measured shape), so the bwd cond cannot fire on Thor.
+_CUTEDSL_BWD_OFF = (
+    _CUTEDSL_RMSNORM_ARCH_OK and torch.cuda.get_device_capability()[0] == 11
+)
+_CUTEDSL_BWD_SKIP = "cutedsl rms_norm backward is not enabled on SM 11.0"
+
+# Per-arch (fits, overflows) normalized sizes for the smem-budget conditions.
+# Defaults below cover SM90/SM100 (cluster 16, 228 KB opt-in smem); SM11.0
+# keeps that smem but clusters at most 8, and SM12x clusters at 8 with 99 KB.
+_FWD_SMEM_BOUNDARY = {11: (1 << 19, 1 << 20), 12: (1 << 18, 1 << 19)}
+_BWD_SMEM_BOUNDARY = {
+    11: ((1 << 17, True), (1 << 18, False)),
+    12: ((1 << 16, True), (1 << 17, False)),
+}
+
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @skipIfNoCuteDSL
@@ -19109,62 +19139,63 @@ class TestFusedRMSNormOverrideRouting(TestCase):
     def test_fwd_cond_fires_supported_fp16(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.float16, device="cuda")
-        w = torch.randn(128, dtype=torch.float16, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, 1e-5))
+        x = torch.randn(8, _FIRING_N, dtype=torch.float16, device="cuda")
+        w = torch.randn(_FIRING_N, dtype=torch.float16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, 1e-5))
 
     def test_fwd_cond_fires_supported_bf16(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.bfloat16, device="cuda")
-        w = torch.randn(128, dtype=torch.bfloat16, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, 1e-5))
+        x = torch.randn(8, _FIRING_N, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(_FIRING_N, dtype=torch.bfloat16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, 1e-5))
 
     def test_fwd_cond_fires_supported_fp32(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.float32, device="cuda")
-        w = torch.randn(128, dtype=torch.float32, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, 1e-5))
+        x = torch.randn(8, _FIRING_N, dtype=torch.float32, device="cuda")
+        w = torch.randn(_FIRING_N, dtype=torch.float32, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, 1e-5))
 
     def test_fwd_cond_fires_weight_none(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.float16, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], None, 1e-5))
+        x = torch.randn(8, _FIRING_N, dtype=torch.float16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], None, 1e-5))
 
     def test_fwd_cond_fires_eps_none(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.float16, device="cuda")
-        w = torch.randn(128, dtype=torch.float16, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, None))
+        x = torch.randn(8, _FIRING_N, dtype=torch.float16, device="cuda")
+        w = torch.randn(_FIRING_N, dtype=torch.float16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, None))
 
     def test_fwd_cond_fires_multi_dim_normalized_shape(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(2, 4, 8, 16, dtype=torch.bfloat16, device="cuda")
-        w = torch.randn(8, 16, dtype=torch.bfloat16, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [8, 16], w, 1e-5))
+        half = _FIRING_N // 8
+        x = torch.randn(2, 4, 8, half, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(8, half, dtype=torch.bfloat16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [8, half], w, 1e-5))
 
     def test_fwd_cond_fires_non_contiguous_input(self):
         # The cond accepts non-contiguous inputs; the impl reshapes+copies.
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        base = torch.randn(8, 256, dtype=torch.float32, device="cuda")
+        base = torch.randn(8, 2 * _FIRING_N, dtype=torch.float32, device="cuda")
         x = base[:, ::2]
         self.assertFalse(x.is_contiguous())
-        w = torch.randn(128, dtype=torch.float32, device="cuda")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, 1e-5))
+        w = torch.randn(_FIRING_N, dtype=torch.float32, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, 1e-5))
 
     def test_fwd_cond_fires_without_materializing_cow(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
-        x = torch.randn(8, 128, dtype=torch.float16, device="cuda")._lazy_clone()
-        w = torch.randn(128, dtype=torch.float16, device="cuda")._lazy_clone()
+        x = torch.randn(8, _FIRING_N, dtype=torch.float16, device="cuda")._lazy_clone()
+        w = torch.randn(_FIRING_N, dtype=torch.float16, device="cuda")._lazy_clone()
         if not torch._C._is_cow_tensor(x):
             self.skipTest("allocator does not support COW sharing")
-        self.assertTrue(_fused_rms_norm_cond(x, [128], w, 1e-5))
+        self.assertTrue(_fused_rms_norm_cond(x, [_FIRING_N], w, 1e-5))
         self.assertTrue(torch._C._is_cow_tensor(x))
         self.assertTrue(torch._C._is_cow_tensor(w))
 
@@ -19220,11 +19251,13 @@ class TestFusedRMSNormOverrideRouting(TestCase):
         self.assertFalse(_fused_rms_norm_cond(x, [n], None, 1e-5))
 
     def test_fwd_cond_smem_boundary(self):
-        # SM12x has a smaller cluster and smem budget than SM90/SM100.
+        # The boundary tracks the device's cluster cap and opt-in smem:
+        # SM90/SM100 cluster 16 at 228 KB, SM11.0 cluster 8 at 228 KB, SM12x
+        # cluster 8 at 99 KB. Each pair brackets the budget from both sides.
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_cond
 
         major, _ = torch.cuda.get_device_capability()
-        fit_n, overflow_n = (1 << 18, 1 << 19) if major == 12 else (1 << 20, 1 << 21)
+        fit_n, overflow_n = _FWD_SMEM_BOUNDARY.get(major, (1 << 20, 1 << 21))
         x = torch.empty(1, fit_n, dtype=torch.bfloat16, device="cuda")
         self.assertTrue(_fused_rms_norm_cond(x, [fit_n], None, 1e-5))
         x = torch.empty(1, overflow_n, dtype=torch.bfloat16, device="cuda")
@@ -19232,14 +19265,19 @@ class TestFusedRMSNormOverrideRouting(TestCase):
 
     def test_bwd_cond_false_on_huge_normalized_dim(self):
         # The bwd smem footprint is smem_stages * (x + dout) tiles, so its
-        # bound is tighter than the fwd's and tighter again on SM12x.
+        # bound is tighter than the fwd's and tighter again on SM11.0 and
+        # SM12x, which cluster at most 8 CTAs per row.
         from torch._native.ops.norm.rmsnorm_impl import (
             _fused_rms_norm_backward_cond,
         )
 
         major, _ = torch.cuda.get_device_capability()
-        cases = ((1 << 16, True), (1 << 17, False)) if major == 12 else ((1 << 18, True), (1 << 19, False))
+        cases = _BWD_SMEM_BOUNDARY.get(
+            major, ((1 << 18, True), (1 << 19, False))
+        )
         for n, expected in cases:
+            if _CUTEDSL_BWD_OFF:
+                expected = False
             x = torch.empty(1, n, dtype=torch.bfloat16, device="cuda")
             gout = torch.empty(1, n, dtype=torch.bfloat16, device="cuda")
             rstd = torch.empty(1, 1, dtype=torch.float32, device="cuda")
@@ -19295,13 +19333,86 @@ class TestFusedRMSNormOverrideRouting(TestCase):
             _fused_rms_norm_cond,
         )
 
-        N = 2048
+        N = _FIRING_N
         w = torch.randn(N, dtype=torch.bfloat16, device="cuda")
         small = _make_misaligned_rmsnorm_input(self, 8, N, torch.bfloat16)
         self.assertFalse(_fused_rms_norm_cond(small, [N], w, 1e-5))
         large = _make_misaligned_rmsnorm_input(self, _MISALIGNED_MIN_NUMEL // N, N, torch.bfloat16)
         self.assertTrue(_fused_rms_norm_cond(large, [N], w, 1e-5))
 
+    @unittest.skipIf(not _CUTEDSL_BWD_OFF, "only SM 11.0 gates on profitability")
+    def test_sm110_cond_gated_on_profitability(self):
+        # On SM 11.0 the kernel is faster than aten but eager dispatch is not,
+        # so narrow forward rows and every backward fall back. See
+        # _SM110_MIN_FWD_N and _bwd_arch_unprofitable.
+        from torch._native.ops.norm.rmsnorm_impl import (
+            _SM110_MIN_FWD_N,
+            _fused_rms_norm_backward_cond,
+            _fused_rms_norm_cond,
+        )
+
+        narrow = _SM110_MIN_FWD_N // 2
+        x = torch.randn(8, narrow, dtype=torch.float16, device="cuda")
+        w = torch.randn(narrow, dtype=torch.float16, device="cuda")
+        self.assertFalse(_fused_rms_norm_cond(x, [narrow], w, 1e-5))
+
+        x = torch.randn(8, _SM110_MIN_FWD_N, dtype=torch.float16, device="cuda")
+        w = torch.randn(_SM110_MIN_FWD_N, dtype=torch.float16, device="cuda")
+        self.assertTrue(_fused_rms_norm_cond(x, [_SM110_MIN_FWD_N], w, 1e-5))
+
+        shape = (8, 128)
+        x = torch.randn(*shape, dtype=torch.float16, device="cuda")
+        w = torch.randn(128, dtype=torch.float16, device="cuda")
+        gout = torch.randn(*shape, dtype=torch.float16, device="cuda")
+        rstd = torch.empty(shape[0], dtype=torch.float32, device="cuda")
+        self.assertFalse(
+            _fused_rms_norm_backward_cond(gout, x, [128], rstd, w, [True, True])
+        )
+
+    @unittest.skipIf(not _CUTEDSL_BWD_OFF, "only SM 11.0 gates on profitability")
+    def test_sm110_gates_lift_under_cuda_graph_capture(self):
+        # The gates exist to avoid per-call Python dispatch. Capture pays that
+        # once and replays it away, so both must stop declining while the
+        # stream is capturing (make_graphed_callables relies on this, and it
+        # graphs the backward too).
+        from torch._native.ops.norm.rmsnorm_impl import (
+            _SM110_MIN_FWD_N,
+            _fused_rms_norm_backward_cond,
+            _fused_rms_norm_cond,
+        )
+
+        narrow = _SM110_MIN_FWD_N // 2
+        x = torch.randn(8, narrow, dtype=torch.float16, device="cuda")
+        w = torch.randn(narrow, dtype=torch.float16, device="cuda")
+        gout = torch.randn(8, narrow, dtype=torch.float16, device="cuda")
+        rstd = torch.empty(8, dtype=torch.float32, device="cuda")
+
+        self.assertFalse(_fused_rms_norm_cond(x, [narrow], w, 1e-5))
+        self.assertFalse(
+            _fused_rms_norm_backward_cond(
+                gout, x, [narrow], rstd, w, [True, True]
+            )
+        )
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.nn.functional.rms_norm(x, [narrow], w)
+        torch.cuda.current_stream().wait_stream(side)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=side):
+            # A real op keeps the capture non-empty; the assertions are what
+            # this test is for.
+            torch.nn.functional.rms_norm(x, [narrow], w)
+            fwd_ok = _fused_rms_norm_cond(x, [narrow], w, 1e-5)
+            bwd_ok = _fused_rms_norm_backward_cond(
+                gout, x, [narrow], rstd, w, [True, True]
+            )
+        self.assertTrue(fwd_ok)
+        self.assertTrue(bwd_ok)
+
+    @unittest.skipIf(_CUTEDSL_BWD_OFF, _CUTEDSL_BWD_SKIP)
     def test_bwd_cond_misaligned_input_gated_on_size(self):
         # Same gate as the fwd, checked for both x and grad_out.
         from torch._native.ops.norm.rmsnorm_impl import (
@@ -19338,6 +19449,7 @@ class TestFusedRMSNormOverrideRouting(TestCase):
             subtest([False, True], name="mask_FT"),
         ],
     )
+    @unittest.skipIf(_CUTEDSL_BWD_OFF, _CUTEDSL_BWD_SKIP)
     def test_bwd_cond_fires(self, output_mask: list[bool]) -> None:
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_backward_cond
 
@@ -19354,6 +19466,7 @@ class TestFusedRMSNormOverrideRouting(TestCase):
             )
         )
 
+    @unittest.skipIf(_CUTEDSL_BWD_OFF, _CUTEDSL_BWD_SKIP)
     def test_bwd_cond_fires_without_materializing_cow(self):
         from torch._native.ops.norm.rmsnorm_impl import _fused_rms_norm_backward_cond
 

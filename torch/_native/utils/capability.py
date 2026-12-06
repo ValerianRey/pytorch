@@ -36,7 +36,7 @@ def _arch_ok(idx: int, majors: tuple[int, ...]) -> bool:
 def device_ok(x: torch.Tensor, majors: tuple[int, ...]) -> bool:
     """Whether x is CUDA, not HIP, on a caller-supported compute-capability major.
     Majors are an explicit allowlist because families differ; this avoids admitting
-    untested hardware such as SM 11.0.
+    hardware the family has not been validated on.
     """
     if x.device.type != "cuda" or torch.version.hip is not None:
         return False
