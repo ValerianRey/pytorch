@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 from copy import deepcopy
+from itertools import pairwise
 
 import torch
 import torch.nn as nn
@@ -12,6 +13,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -25,6 +27,9 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     NUM_DEVICES,
     with_comms,
 )
+
+
+funcol = torch.ops.c10d_functional
 
 
 # shard function to do full sharding on all parameters of a module
@@ -270,6 +275,62 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             # on different ranks
             inp = torch.ones(8, 10, device=self.device_type)
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
+
+    @with_comms
+    @parametrize("foreach", [False, True])
+    def test_muon_1d_sharding(self, foreach):
+        mesh = self.build_device_mesh()
+
+        # Muon only supports 2D parameters, so use a bias-free MLP. Its two middle
+        # layers have the same shape, and on 4 ranks, the shards of its last layer
+        # are uneven.
+        sizes = [8, 16, 16, 16, 6]
+        layers = [nn.Linear(i, o, bias=False) for i, o in pairwise(sizes)]
+        mod = nn.Sequential(*layers).to(self.device_type)
+        opt = torch.optim.Muon(mod.parameters(), lr=0.1, foreach=foreach)
+
+        dist_mod = distribute_module(deepcopy(mod), mesh, shard_fn, input_fn, output_fn)
+        dist_opt = torch.optim.Muon(dist_mod.parameters(), lr=0.1, foreach=foreach)
+
+        inp = torch.ones(8, 8, device=self.device_type)
+        self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
+
+    @with_comms
+    @parametrize("foreach", [False, True])
+    def test_muon_dtensor_newtonschulz(self, foreach):
+        from torch.optim import _muon
+
+        mesh_1d = self.build_device_mesh()
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
+        shapes = [(8, 12), (8, 12), (6, 6)]
+        grads = [torch.randn(shape, device=self.device_type) for shape in shapes]
+        single_ns = _muon._zeropower_via_newtonschulz
+        multi_ns = _muon._multi_tensor_zeropower_via_newtonschulz
+        expected = [single_ns(g, *args) for g in grads]
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        layouts = [(mesh_1d, [Shard(0)]), (mesh_1d, [Shard(1)])]
+        layouts += [(mesh_1d, [Replicate()]), (mesh_2d, [Shard(0), Shard(1)])]
+        for mesh, placements in layouts:
+            dist_grads = [distribute_tensor(g, mesh, placements) for g in grads]
+            with CommDebugMode() as comm_mode:
+                if foreach:
+                    actual = multi_ns(dist_grads, *args)
+                else:
+                    actual = [single_ns(g, *args) for g in dist_grads]
+            # One gather per sharded mesh dim of several ranks, for each update or
+            # for each batch of same-shape updates
+            dims = enumerate(placements)
+            sharded = sum(isinstance(p, Shard) and mesh.size(d) > 1 for d, p in dims)
+            gathers = sharded * (2 if foreach else 3)
+            counts = comm_mode.get_comm_counts()
+            self.assertEqual(counts[funcol.all_gather_into_tensor], gathers)
+            self.assertEqual(comm_mode.get_total_counts(), gathers)
+            for a, e in zip(actual, expected):
+                self.assertIsInstance(a, DTensor)
+                self.assertEqual(a.placements, tuple(placements))
+                # bmm and mm can round differently in bf16
+                self.assertEqual(a.full_tensor().float(), e.float(), atol=5e-2, rtol=0)
 
     @with_comms
     def test_adagrad_1d_sharding(self):

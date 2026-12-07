@@ -121,10 +121,81 @@ def _zeropower_via_newtonschulz(
     Implementation reference: https://github.com/KellerJordan/Muon/blob/master/muon.py
     with suggestions by @jxbz, @leloykun, and @YouJiacheng.
     """
+    if type(update) is not Tensor:
+        gathered = _gathered_zeropower_via_newtonschulz(
+            [update], ns_coefficients, ns_steps, eps
+        )
+        if gathered is not None:
+            return gathered[0]
     ortho_update = update.to(dtype=torch.bfloat16, copy=True)
     # Ensure spectral norm is at most 1
     ortho_update.div_(ortho_update.norm().clamp(min=eps))
     return _newtonschulz_iterations(ortho_update, ns_coefficients, ns_steps)
+
+
+def _gathered_zeropower_via_newtonschulz(
+    updates: list[Tensor],
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> list[Tensor] | None:
+    """
+    Orthogonalizes DTensor updates, or returns None if they are not supported.
+
+    The Newton-Schulz iterations need whole matrices: on sharded DTensors, each of
+    their matmuls issues collectives. Instead, the bf16 shards of the updates that
+    have the same shape and placements are stacked and gathered with one collective
+    per sharded mesh dim, every rank orthogonalizes the full updates like plain
+    tensors, and keeps its own shards of the results.
+    """
+    if not torch.distributed.is_available():
+        return None
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    groups: dict[tuple, list[int]] = {}
+    for i, u in enumerate(updates):
+        if type(u) is not DTensor:
+            return None
+        if any(type(p) not in (Shard, Replicate) for p in u.placements):
+            return None
+        mesh = u.device_mesh
+        # from_local would move the shards to the mesh device
+        if u.device.type != mesh.device_type:
+            return None
+        # The shards of a rank outside of the mesh are empty
+        if mesh.get_coordinate() is not None:
+            groups.setdefault((mesh, u.placements, u.shape), []).append(i)
+    for (mesh, placements, shape), indices in groups.items():
+        # The stacked updates have a leading batch dim, which shifts the shard dims
+        batch_placements = tuple(
+            Shard(p.dim + 1) if isinstance(p, Shard) else p for p in placements
+        )
+        size = max(1, _MAX_NS_BATCH_NUMEL // max(1, shape.numel()))
+        for k in range(0, len(indices), size):
+            chunk = indices[k : k + size]
+            shards = [cast(DTensor, updates[i]).to_local() for i in chunk]
+            local = shards[0].new_empty(
+                (len(chunk), *shards[0].shape), dtype=torch.bfloat16
+            )
+            torch._foreach_copy_(local.unbind(), shards)
+            del shards
+            batch_shape = torch.Size((len(chunk), *shape))
+            batch_stride = (shape.numel(), shape[1], 1)
+            batch = DTensor.from_local(
+                local, mesh, batch_placements, shape=batch_shape, stride=batch_stride
+            )
+            full = list(batch.full_tensor().unbind())
+            full = _multi_tensor_zeropower_via_newtonschulz(
+                full, ns_coefficients, ns_steps, eps
+            )
+            # Every rank has the full results, so nothing is communicated
+            replicated = [Replicate()] * mesh.ndim
+            batch = DTensor.from_local(torch.stack(full), mesh, replicated)
+            del full
+            batch = batch.redistribute(mesh, batch_placements)
+            for i, x in zip(chunk, batch.unbind()):
+                updates[i] = x
+    return updates
 
 
 def _multi_tensor_zeropower_via_newtonschulz(
@@ -139,12 +210,19 @@ def _multi_tensor_zeropower_via_newtonschulz(
     Updates of at most ``_MAX_BATCHED_MATRIX_NUMEL`` elements that have the same
     shape, up to a transpose, are copied into bf16 batches of at most
     ``_MAX_NS_BATCH_NUMEL`` elements, which run the Newton-Schulz iterations with
-    ``bmm`` / ``baddbmm``. Tensor subclasses (e.g. DTensor) are not batched.
+    ``bmm`` / ``baddbmm``. DTensors are gathered first, see
+    :func:`_gathered_zeropower_via_newtonschulz`. Other tensor subclasses are not
+    batched.
 
     To keep the peak memory low, the entries of ``updates`` are replaced in place as
     soon as their successors are computed, so that they can be freed.
     """
     if any(type(u) is not Tensor for u in updates):
+        gathered = _gathered_zeropower_via_newtonschulz(
+            updates, ns_coefficients, ns_steps, eps
+        )
+        if gathered is not None:
+            return gathered
         for i, u in enumerate(updates):
             updates[i] = _zeropower_via_newtonschulz(u, ns_coefficients, ns_steps, eps)
         return updates
@@ -414,6 +492,11 @@ Muon.__doc__ = (
         supported version), the Gram products of large updates use a symmetric
         CuTeDSL kernel, which is compiled on first use. Setting
         ``torch.backends.python_native.cutedsl.enabled = False`` disables it.
+
+    .. note::
+        :class:`~torch.distributed.tensor.DTensor` updates with ``Shard`` or
+        ``Replicate`` placements are all-gathered in bf16 and orthogonalized in full
+        on every rank. Each rank keeps its own shards of the results.
 
     Example:
         >>> # xdoctest: +SKIP
