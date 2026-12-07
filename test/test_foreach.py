@@ -2638,6 +2638,33 @@ class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
             )
         self._check(shapes, torch.bfloat16, "cuda")
 
+    @skipIfNoNvmath
+    @unittest.skipUnless(
+        torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"
+    )
+    def test_foreach_mm_nvmath_consecutive_calls(self):
+        from torch._native.ops.foreach_mm.impl import _check_nvmath_cublaslt
+
+        if not _check_nvmath_cublaslt():
+            self.skipTest(
+                "cuBLASLt grouped GEMM unavailable (nvmath present but "
+                "cublasLtGroupedMatrixLayoutCreate missing)"
+            )
+        kwargs = {"dtype": torch.bfloat16, "device": "cuda"}
+        A1 = list(torch.randn(4, 512, 512, **kwargs).unbind())
+        A2 = list(torch.randn(4, 512, 512, **kwargs).unbind())
+        ref = [torch.mm(a, a) for a in A1 + A2]
+        # Same shapes, so both calls below reuse the object that this call caches
+        torch.foreach.mm(A2, A2)
+        torch.cuda.synchronize()
+        # Queue work so that both calls are issued before the first one runs
+        busy = torch.randn(8192, 8192, device="cuda")
+        for _ in range(4):
+            busy @ busy
+        out = torch.foreach.mm(A1, A1) + torch.foreach.mm(A2, A2)
+        for o, r in zip(out, ref):
+            self.assertEqual(o, r)
+
 
 instantiate_parametrized_tests(TestForeachMMCUDA)
 

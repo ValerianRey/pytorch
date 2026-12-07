@@ -98,11 +98,7 @@ class ForeachMMCublasLt:
         )
         d_m, d_n, d_k, d_lda, d_ldb, d_ldd = [dims[i] for i in range(6)]
 
-        # Pinned host + device buffers for pointer arrays [Aptr|Bptr|Dptr]
-        self._pinned = torch.empty(3 * G, dtype=torch.int64, pin_memory=True)
-        self._pinned_raw = ctypes.cast(
-            self._pinned.data_ptr(), ctypes.POINTER(ctypes.c_int64)
-        )
+        # Device buffer for pointer arrays [Aptr|Bptr|Dptr]
         self._dev_ptrs = torch.empty(3 * G, dtype=torch.int64, device=device)
 
         # alpha=1.0, beta=0.0 as device float32
@@ -212,15 +208,18 @@ class ForeachMMCublasLt:
             G, max_M, max_Np, dtype=self._dtype, device=self._dev_ptrs.device
         )
 
-        # Fill pinned host buffer with device pointers, async copy to GPU
-        h = self._pinned_raw
+        # Fill pinned host buffer with device pointers, async copy to GPU.
+        # The buffer belongs to this call: the copy can run after the next call
+        # on this cached object has filled its own.
+        pinned = torch.empty(3 * G, dtype=torch.int64, pin_memory=True)
+        h = ctypes.cast(pinned.data_ptr(), ctypes.POINTER(ctypes.c_int64))
         out_base = out_buf.data_ptr()
         out_stride = self._out_stride_bytes
         for i in range(G):
             h[i] = mat2_list[i].data_ptr()
             h[G + i] = self_list[i].data_ptr()
             h[2 * G + i] = out_base + i * out_stride
-        self._dev_ptrs.copy_(self._pinned, non_blocking=True)
+        self._dev_ptrs.copy_(pinned, non_blocking=True)
 
         cublasLt.matmul(
             self._handle,
