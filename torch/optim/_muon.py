@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import MutableMapping
-from typing import cast
+from typing import cast, TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -20,6 +20,10 @@ from .optimizer import (
     ParamsT,
 )
 
+
+if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor
 
 __all__ = ["Muon", "muon"]
 
@@ -198,6 +202,156 @@ def _gathered_zeropower_via_newtonschulz(
     return updates
 
 
+def _owner_plan(
+    shapes: list[torch.Size], world_size: int
+) -> list[tuple[torch.Size, list[int], list[int]]]:
+    """
+    Assigns each update to the rank that orthogonalizes it, balancing the cost of
+    the Newton-Schulz iterations over the ranks. Returns, for each shape, the
+    indices of its updates and how many of them each rank owns, in rank order.
+    """
+    groups: dict[torch.Size, list[int]] = {}
+    for i, shape in enumerate(shapes):
+        groups.setdefault(shape, []).append(i)
+
+    def cost(shape: torch.Size) -> int:
+        m, n = sorted(shape)
+        return m * m * (2 * n + m)
+
+    loads = [0] * world_size
+    plan = []
+    for shape in sorted(groups, key=cost, reverse=True):
+        counts = [0] * world_size
+        for _ in groups[shape]:
+            owner = loads.index(min(loads))
+            counts[owner] += 1
+            loads[owner] += cost(shape)
+        plan.append((shape, groups[shape], counts))
+    return plan
+
+
+def _owner_layout(tensors: list[Tensor]) -> tuple["DeviceMesh", int] | None:
+    """
+    Returns the mesh and the sharded dim of DTensors that are all sharded along the
+    same dim of a 1-D mesh, and None for other tensors.
+    """
+    # In grad mode, the local shards cannot be updated in place
+    if not torch.distributed.is_available() or torch.is_grad_enabled():
+        return None
+    from torch.distributed.tensor import DTensor, Shard
+
+    first = tensors[0]
+    if type(first) is not DTensor:
+        return None
+    mesh, placements = first.device_mesh, first.placements
+    if mesh.ndim != 1 or type(placements[0]) is not Shard:
+        return None
+    if mesh.get_coordinate() is None:
+        return None
+    for x in tensors:
+        if type(x) is not DTensor or x.device_mesh != mesh:
+            return None
+        # The collectives of the mesh need the shards to be on its device
+        if x.placements != placements or x.device.type != mesh.device_type:
+            return None
+        if type(x.to_local()) is not Tensor:
+            return None
+    return mesh, placements[0].dim
+
+
+def _owned_zeropower_via_newtonschulz(
+    updates: list[Tensor],
+    shapes: list[torch.Size],
+    mesh: "DeviceMesh",
+    dim: int,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> list[Tensor]:
+    """
+    Orthogonalizes updates of the given shapes from their local shards along ``dim``
+    on a 1-D mesh, and returns the local shards of the results.
+
+    Unlike :func:`_gathered_zeropower_via_newtonschulz`, each update is orthogonalized
+    by a single rank, its owner. A first all-to-all sends every owner the bf16 shards
+    of its updates, the owners orthogonalize their full updates like plain tensors,
+    and a second all-to-all sends the shards of the results back.
+    """
+    from torch.distributed._functional_collectives import all_to_all_single, wait_tensor
+    from torch.distributed.tensor import Shard
+
+    world_size, rank = mesh.size(), mesh.get_local_rank()
+    plan = _owner_plan(shapes, world_size)
+
+    def layout(mine: bool) -> tuple[list[int], list[tuple[int, int, torch.Size]]]:
+        # The layout of a buffer exchanged with the other ranks, as the number of
+        # elements for each peer and the (peer, plan index, shape) of its blocks.
+        # For each peer and each shape, a block stacks the shards that the peer
+        # holds of the updates this rank owns if mine, else the shards that this
+        # rank holds of the updates the peer owns.
+        sizes, blocks = [0] * world_size, []
+        for peer in range(world_size):
+            owner, holder = (rank, peer) if mine else (peer, rank)
+            for g, (shape, _, counts) in enumerate(plan):
+                if counts[owner]:
+                    local = list(shape)
+                    local[dim] = Shard.local_shard_size_and_offset(
+                        local[dim], world_size, holder
+                    )[0]
+                    blocks.append((peer, g, torch.Size((counts[owner], *local))))
+                    sizes[peer] += blocks[-1][2].numel()
+        return sizes, blocks
+
+    def views(
+        buffer: Tensor, blocks: list[tuple[int, int, torch.Size]]
+    ) -> list[Tensor]:
+        chunks = buffer.split([shape.numel() for _, _, shape in blocks])
+        return [x.view(shape) for x, (_, _, shape) in zip(chunks, blocks)]
+
+    theirs_sizes, theirs_blocks = layout(mine=False)
+    mine_sizes, mine_blocks = layout(mine=True)
+    theirs = updates[0].new_empty(sum(theirs_sizes), dtype=torch.bfloat16)
+    group = mesh.get_group()
+
+    # The owners of the updates of a shape take them in rank order
+    taken = [0] * len(plan)
+    indices = []
+    for _, g, shape in theirs_blocks:
+        indices.extend(plan[g][1][taken[g] : taken[g] + shape[0]])
+        taken[g] += shape[0]
+    dsts = [x for block in views(theirs, theirs_blocks) for x in block.unbind()]
+    torch._foreach_copy_(dsts, [updates[i] for i in indices])
+    del dsts
+    # Views of an unwaited collective would make every op on them wait for it
+    mine = wait_tensor(all_to_all_single(theirs, mine_sizes, theirs_sizes, group))
+    del theirs
+
+    parts: list[list[Tensor]] = [[] for _ in plan]
+    for (_, g, _), block in zip(mine_blocks, views(mine, mine_blocks)):
+        parts[g].append(block)
+    full = [x for p in parts if p for x in torch.cat(p, dim=dim + 1).unbind()]
+    del parts
+    full = _multi_tensor_zeropower_via_newtonschulz(
+        full, ns_coefficients, ns_steps, eps
+    )
+
+    owned = {}
+    for g, (_, _, counts) in enumerate(plan):
+        if counts[rank]:
+            owned[g] = torch.stack(full[: counts[rank]])
+            del full[: counts[rank]]
+    for (peer, g, shape), block in zip(mine_blocks, views(mine, mine_blocks)):
+        offset = Shard.local_shard_size_and_offset(plan[g][0][dim], world_size, peer)[1]
+        block.copy_(owned[g].narrow(dim + 1, offset, shape[dim + 1]))
+    del owned
+    theirs = wait_tensor(all_to_all_single(mine, theirs_sizes, mine_sizes, group))
+
+    shards = [x for block in views(theirs, theirs_blocks) for x in block.unbind()]
+    for i, x in zip(indices, shards):
+        updates[i] = x
+    return updates
+
+
 def _multi_tensor_zeropower_via_newtonschulz(
     updates: list[Tensor],
     ns_coefficients: tuple[float, float, float],
@@ -290,6 +444,7 @@ class Muon(Optimizer):
         adjust_lr_fn: str | None = None,
         *,
         foreach: bool | None = None,
+        dtensor_mode: str = "duplicated",
     ) -> None:
         if isinstance(lr, Tensor) and lr.numel() != 1:
             raise ValueError("Tensor lr must be 1-element")
@@ -308,6 +463,9 @@ class Muon(Optimizer):
                 f"Adjust learning rate function {adjust_lr_fn} is not supported"
             )
 
+        if dtensor_mode not in ("duplicated", "owner"):
+            raise ValueError(f"DTensor mode {dtensor_mode} is not supported")
+
         defaults = {
             "lr": lr,
             "weight_decay": weight_decay,
@@ -318,6 +476,7 @@ class Muon(Optimizer):
             "ns_steps": ns_steps,
             "adjust_lr_fn": adjust_lr_fn,
             "foreach": foreach,
+            "dtensor_mode": dtensor_mode,
         }
         super().__init__(params, defaults)
 
@@ -334,6 +493,7 @@ class Muon(Optimizer):
         # that state dicts saved by older versions of Muon load cleanly.
         for group in self.param_groups:
             group.setdefault("foreach", None)
+            group.setdefault("dtensor_mode", "duplicated")
 
     def _init_group(
         self,
@@ -393,6 +553,7 @@ class Muon(Optimizer):
                 grads,
                 muon_momentum_bufs,
                 foreach=group["foreach"],
+                dtensor_mode=group["dtensor_mode"],
                 lr=lr,
                 weight_decay=weight_decay,
                 momentum=momentum,
@@ -485,6 +646,12 @@ Muon.__doc__ = (
             that have the same shape, up to a transpose, so the results can differ
             slightly from those of the for-loop implementation, and depend on which
             parameters are batched together.
+        dtensor_mode (str, optional): how the updates of :class:`~torch.distributed.tensor.DTensor`
+            parameters are orthogonalized. With "duplicated", every rank gathers the full updates and
+            orthogonalizes all of them. With "owner", each update is orthogonalized by a single rank,
+            which gets its shards from the other ranks and sends them the shards of the result. "owner"
+            needs the multi-tensor implementation and parameters sharded along the same dim of a 1-D
+            mesh, and falls back to "duplicated" otherwise. (default: "duplicated")
 
     .. note::
         In eager mode, on CUDA devices of compute capability 10.x where CuTeDSL is
@@ -494,6 +661,7 @@ Muon.__doc__ = (
         ``torch.backends.python_native.cutedsl.enabled = False`` disables it.
 
     .. note::
+        With ``dtensor_mode="duplicated"``,
         :class:`~torch.distributed.tensor.DTensor` updates with ``Shard`` or
         ``Replicate`` placements are all-gathered in bf16 and orthogonalized in full
         on every rank. Each rank keeps its own shards of the results.
@@ -546,6 +714,7 @@ def _single_tensor_muon(
     eps: float,
     adjust_lr_fn: str | None,
     has_complex: bool,
+    dtensor_mode: str = "duplicated",
 ) -> None:
     lr = _to_scalar(lr)
     if has_complex:
@@ -584,6 +753,7 @@ def _multi_tensor_muon(
     eps: float,
     adjust_lr_fn: str | None,
     has_complex: bool,
+    dtensor_mode: str = "duplicated",
 ) -> None:
     lr = _to_scalar(lr)
     if has_complex:
@@ -602,27 +772,42 @@ def _multi_tensor_muon(
         device_grads = cast(list[Tensor], device_grads_)
         device_bufs = cast(list[Tensor], device_bufs_)
 
+        shapes = [p.shape for p in device_params]
+        layout = None
+        if dtensor_mode == "owner":
+            layout = _owner_layout(device_params + device_grads + device_bufs)
+        if layout is not None:
+            # The step runs on the local shards: the DTensor ops and the DTensors
+            # of the results would cost more than the step on many parameters
+            device_params = [cast("DTensor", p).to_local() for p in device_params]
+            device_grads = [cast("DTensor", g).to_local() for g in device_grads]
+            device_bufs = [cast("DTensor", b).to_local() for b in device_bufs]
+
         torch._foreach_lerp_(device_bufs, device_grads, 1 - momentum)
         if nesterov:
             updates = list(torch._foreach_lerp(device_grads, device_bufs, momentum))
         else:
             updates = list(device_bufs)
 
-        updates = _multi_tensor_zeropower_via_newtonschulz(
-            updates, ns_coefficients, ns_steps, eps
-        )
+        ns_args = (ns_coefficients, ns_steps, eps)
+        if layout is not None:
+            updates = _owned_zeropower_via_newtonschulz(
+                updates, shapes, *layout, *ns_args
+            )
+        else:
+            updates = _multi_tensor_zeropower_via_newtonschulz(updates, *ns_args)
 
         torch._foreach_mul_(device_params, 1 - lr * weight_decay)
 
         # Group the add by shape: the adjusted lr depends on the shape, and
         # _foreach_add_ takes a single alpha per call.
-        add_groups: dict[tuple[int, int], list[int]] = {}
-        for i, p in enumerate(device_params):
-            add_groups.setdefault((p.size(0), p.size(1)), []).append(i)
-        for indices in add_groups.values():
+        add_groups: dict[torch.Size, list[int]] = {}
+        for i, shape in enumerate(shapes):
+            add_groups.setdefault(shape, []).append(i)
+        for shape, indices in add_groups.items():
             group_params = [device_params[i] for i in indices]
             group_updates = [updates[i] for i in indices]
-            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, group_params[0].shape)
+            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, shape)
             torch._foreach_add_(group_params, group_updates, alpha=-adjusted_lr)
 
 
@@ -642,6 +827,7 @@ def muon(
     eps: float,
     adjust_lr_fn: str | None,
     has_complex: bool,
+    dtensor_mode: str = "duplicated",
 ) -> None:
     if ns_steps >= 100:
         raise ValueError(
@@ -649,6 +835,8 @@ def muon(
         )
     if len(ns_coefficients) != 3:
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
+    if dtensor_mode not in ("duplicated", "owner"):
+        raise ValueError(f"DTensor mode {dtensor_mode} is not supported")
 
     if foreach is None:
         _, foreach = _default_to_fused_or_foreach(
@@ -673,6 +861,7 @@ def muon(
         eps=eps,
         adjust_lr_fn=adjust_lr_fn,
         has_complex=has_complex,
+        dtensor_mode=dtensor_mode,
     )
 
 

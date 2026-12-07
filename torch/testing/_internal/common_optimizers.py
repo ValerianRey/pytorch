@@ -972,6 +972,16 @@ def optim_error_inputs_func_muon(device, dtype):
         ),
         ErrorOptimizerInput(
             OptimizerInput(
+                params=[param],
+                kwargs={"dtensor_mode": "arbitrary"},
+                desc="unsupported dtensor_mode",
+            ),
+            error_type=ValueError,
+            error_regex="DTensor mode arbitrary is not supported",
+            error_on=OptimizerErrorEnum.CONSTRUCTION_ERROR,
+        ),
+        ErrorOptimizerInput(
+            OptimizerInput(
                 params=[complex_param],
                 kwargs=dict(),
                 desc="does not support complex parameters",

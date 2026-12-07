@@ -30,6 +30,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 
 funcol = torch.ops.c10d_functional
+MUON_DTENSOR_CONFIGS = [(False, "duplicated"), (True, "duplicated"), (True, "owner")]
 
 
 # shard function to do full sharding on all parameters of a module
@@ -277,8 +278,8 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
 
     @with_comms
-    @parametrize("foreach", [False, True])
-    def test_muon_1d_sharding(self, foreach):
+    @parametrize("foreach,dtensor_mode", MUON_DTENSOR_CONFIGS)
+    def test_muon_1d_sharding(self, foreach, dtensor_mode):
         mesh = self.build_device_mesh()
 
         # Muon only supports 2D parameters, so use a bias-free MLP. Its two middle
@@ -290,10 +291,43 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
         opt = torch.optim.Muon(mod.parameters(), lr=0.1, foreach=foreach)
 
         dist_mod = distribute_module(deepcopy(mod), mesh, shard_fn, input_fn, output_fn)
-        dist_opt = torch.optim.Muon(dist_mod.parameters(), lr=0.1, foreach=foreach)
+        config = {"lr": 0.1, "foreach": foreach, "dtensor_mode": dtensor_mode}
+        dist_opt = torch.optim.Muon(dist_mod.parameters(), **config)
 
         inp = torch.ones(8, 8, device=self.device_type)
         self._assert_optimizer(mesh, mod, opt, dist_mod, dist_opt, inp)
+
+    @with_comms
+    @parametrize("shard_dim", [0, 1])
+    def test_muon_owner_mode(self, shard_dim):
+        mesh = self.build_device_mesh()
+        # Transposed shapes, fewer updates of a shape than ranks, and, on 4 ranks,
+        # empty shards
+        shapes = [(8, 12), (8, 12), (12, 8), (6, 6), (3, 3)]
+        params, dist_params = [], []
+        for shape in shapes:
+            p, g = torch.randn(2, *shape, device=self.device_type).unbind()
+            params.append(nn.Parameter(p.clone()))
+            params[-1].grad = g
+            dist_p = distribute_tensor(p, mesh, [Shard(shard_dim)])
+            dist_params.append(nn.Parameter(dist_p))
+            dist_params[-1].grad = distribute_tensor(g, mesh, [Shard(shard_dim)])
+        opt = torch.optim.Muon(params, lr=0.1, foreach=True)
+        config = {"lr": 0.1, "foreach": True, "dtensor_mode": "owner"}
+        dist_opt = torch.optim.Muon(dist_params, **config)
+        # The local tensor mode falls back to the duplicated mode
+        exchanges = 0 if self.is_local_tensor_enabled else 2
+        for _ in range(2):
+            opt.step()
+            with CommDebugMode() as comm_mode:
+                dist_opt.step()
+            counts = comm_mode.get_comm_counts()
+            self.assertEqual(counts[funcol.all_to_all_single], exchanges)
+            if exchanges:
+                self.assertEqual(comm_mode.get_total_counts(), exchanges)
+        for p, dist_p in zip(params, dist_params):
+            # bmm and mm can round differently in bf16
+            self.assertEqual(dist_p.full_tensor(), p, atol=5e-3, rtol=0)
 
     @with_comms
     @parametrize("foreach", [False, True])
