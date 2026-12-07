@@ -2541,10 +2541,21 @@ class TestForeachMMCUDA(_TestForeachMMHelper, TestCase):
         A = [torch.randn(M, K, dtype=dtype) for (M, N, K) in shapes]
         B = [torch.randn(K, N, dtype=dtype) for (M, N, K) in shapes]
         # the only mock is the nvmath availability probe
-        with unittest.mock.patch.object(
-            impl, "_check_nvmath_cublaslt", return_value=available
-        ):
+        with unittest.mock.patch.object(impl, "_nvmath_usable", return_value=available):
             self.assertEqual(impl._foreach_mm_route(A, B), expected)
+
+    # cuBLASLt has grouped GEMM kernels up to SM 11.x; reads no GPU state.
+    @parametrize("major,expected", [(9, True), (10, True), (11, True), (12, False)])
+    def test_foreach_mm_nvmath_usable(self, major, expected):
+        from torch._native.ops.foreach_mm import impl
+
+        props = unittest.mock.Mock(major=major)
+        patch = unittest.mock.patch.object
+        with (
+            patch(impl, "_check_nvmath_cublaslt", return_value=True),
+            patch(torch.cuda, "get_device_properties", return_value=props),
+        ):
+            self.assertEqual(impl._nvmath_usable(torch.device("cuda")), expected)
 
     @unittest.skipUnless(
         torch.cuda.is_available() and SM90OrLater, "requires CUDA SM90+"

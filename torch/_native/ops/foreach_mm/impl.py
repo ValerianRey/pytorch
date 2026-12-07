@@ -13,6 +13,7 @@ Dispatch:
   nvmath cublasLt grouped GEMM:
   - bf16
   - nvmath installed
+  - SM 9.x to 11.x
   |-- YES --> nvmath cublasLt grouped GEMM (uniform and mixed shapes, any G)
   |
   torch._grouped_mm with offs:
@@ -70,6 +71,18 @@ def _check_nvmath_cublaslt() -> bool:
         return False
 
 
+# cuBLASLt has no grouped GEMM kernels above SM 11.x, like
+# cublaslt_grouped_gemm_arch_supported in aten/src/ATen/cuda/CUDABlas.h.
+_MAX_CUBLASLT_GROUPED_GEMM_SM_MAJOR = 11
+
+
+def _nvmath_usable(device: torch.device) -> bool:
+    if not _check_nvmath_cublaslt():
+        return False
+    major = torch.cuda.get_device_properties(device).major
+    return major <= _MAX_CUBLASLT_GROUPED_GEMM_SM_MAJOR
+
+
 def _k_n_16_byte_aligned(a: torch.Tensor, b: torch.Tensor, elem_size: int) -> bool:
     return (a.size(1) * elem_size) % 16 == 0 and (b.size(1) * elem_size) % 16 == 0
 
@@ -100,7 +113,7 @@ def _foreach_mm_cond(
     first_b_rm = first_b.stride(-1) == 1
 
     elem_size = first_a.element_size()
-    nvmath_ok = first_a.dtype == torch.bfloat16 and _check_nvmath_cublaslt()
+    nvmath_ok = first_a.dtype == torch.bfloat16 and _nvmath_usable(first_a.device)
     max_dim = 0
 
     for i in range(len(self)):
@@ -220,7 +233,8 @@ def _can_use_cutlass_grouped_mm(
 
 def _foreach_mm_route(self: list[torch.Tensor], mat2: list[torch.Tensor]) -> _Route:
     """Choose a backend route; assumes _foreach_mm_cond already validated inputs."""
-    if _check_nvmath_cublaslt() and _can_use_nvmath_cublaslt_grouped_mm(self, mat2):
+    nvmath = _nvmath_usable(self[0].device)
+    if nvmath and _can_use_nvmath_cublaslt_grouped_mm(self, mat2):
         return "nvmath_cublaslt_grouped_mm"
     if _can_use_cutlass_grouped_mm(self, mat2):
         return "cutlass_grouped_mm"
